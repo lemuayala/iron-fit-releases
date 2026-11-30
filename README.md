@@ -1,8 +1,9 @@
+<h1 align="center">Iron Fit</h1>
+
 <p align="center">
   <img src="docs/bienvenida.jpg" alt="Iron Fit: pantalla de bienvenida" width="280">
 </p>
 
-<h1 align="center">Iron Fit</h1>
 
 <p align="center">
   <b>Hipertrofia guiada: tu rutina armada con las máquinas de tu gimnasio, la carga de cada serie y tu progreso.</b><br>
