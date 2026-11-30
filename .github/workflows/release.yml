@@ -127,7 +127,7 @@ jobs:
           export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
           echo "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
           chmod +x android/gradlew
-          ./android/gradlew -p android :app:assembleRelease --no-daemon -q
+          ./android/gradlew -p android :app:assembleRelease --no-daemon --console=plain
           rm -f "$ANDROID_KEYSTORE_PATH"
           APK=android/app/build/outputs/apk/release/app-release.apk
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
