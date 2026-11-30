@@ -1,0 +1,163 @@
+# Publica el APK de Android de Iron Fit en este repositorio (público, sin código).
+#
+# Corre acá y no en el repo del código porque en los repos públicos las Actions no tienen límite de minutos.
+# El código es privado: se baja solo para compilar, con un token de solo lectura, y nunca se sube ni se imprime.
+#
+# Resguardos (para que nadie pueda usar este repo público para escalar permisos):
+# - Se dispara solo a mano (dueño del repo) o por horario. Nunca desde un pull request: los de forks no ven los
+#   secretos y este workflow no usa `pull_request_target`.
+# - Permisos mínimos: el token de Actions es de solo lectura salvo en el paso que publica (contents: write, solo este
+#   repo). Las acciones están fijadas a un commit exacto.
+# - La clave de firma vive en el environment «release», que solo acepta la rama main de este repo.
+# - El token para bajar el código (CODE_READ_TOKEN) es fine-grained, de solo lectura y solo sobre lemuayala/iron-fit.
+# - Si la versión ya está publicada, no hace nada.
+#
+# Secretos y variables (se cargan con scripts/android-keystore.ps1 del repo del código):
+# - Repo: CODE_READ_TOKEN (secreto) y NEXT_PUBLIC_POSTHOG_KEY (variable, la clave pública de la web).
+# - Environment «release»: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
+name: Publicar APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Rama o commit del repo del código
+        default: main
+        required: true
+  schedule:
+    # Cada 6 horas: si main del código tiene una versión nueva, la publica sola.
+    - cron: '23 */6 * * *'
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CODE_REPO: lemuayala/iron-fit
+
+jobs:
+  check:
+    name: ¿Hay versión nueva?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - id: v
+        env:
+          CODE_TOKEN: ${{ secrets.CODE_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || 'main' }}
+        run: |
+          if [ -z "$CODE_TOKEN" ]; then echo "::error::Falta el secreto CODE_READ_TOKEN"; exit 1; fi
+          SHA=$(GH_TOKEN="$CODE_TOKEN" gh api "repos/$CODE_REPO/commits/$REF" -q .sha)
+          VERSION=$(GH_TOKEN="$CODE_TOKEN" gh api "repos/$CODE_REPO/contents/package.json?ref=$SHA" -q .content | base64 -d | jq -r .version)
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Versión inválida: $VERSION"; exit 1; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "La v$VERSION ya está publicada."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Hay que publicar la v$VERSION (commit ${SHA::7})."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Armar, firmar y publicar
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      SHA: ${{ needs.check.outputs.sha }}
+    steps:
+      - name: Bajar el código (solo lectura)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ env.SHA }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Compilar la app web
+        env:
+          NEXT_PUBLIC_POSTHOG_KEY: ${{ vars.NEXT_PUBLIC_POSTHOG_KEY }}
+          VERCEL_GIT_COMMIT_SHA: ${{ env.SHA }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          node scripts/sync-android.mjs
+          node scripts/android-icons.mjs
+
+      - name: Armar el APK firmado
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Faltan los secretos de firma en el environment release"; exit 1
+          fi
+          # La clave va fuera del código y se borra al terminar (RUNNER_TEMP).
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          chmod +x android/gradlew
+          ./android/gradlew -p android :app:assembleRelease --no-daemon -q
+          rm -f "$ANDROID_KEYSTORE_PATH"
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          # La app tiene que viajar entera: la página y el código de Next (_next/, que Android descarta por defecto).
+          for f in assets/public/index.html assets/public/_next/static/; do
+            unzip -l "$APK" | grep -q "$f" || { echo "::error::El APK no trae $f"; exit 1; }
+          done
+          cp "$APK" "$RUNNER_TEMP/iron-fit.apk"
+          sha256sum "$RUNNER_TEMP/iron-fit.apk" | cut -d' ' -f1 > "$RUNNER_TEMP/iron-fit.apk.sha256"
+
+      - name: Publicar la versión
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release create "v$VERSION" iron-fit.apk iron-fit.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "Iron Fit $VERSION" --latest \
+            --notes "APK de Android de Iron Fit $VERSION. SHA-256: $(cat iron-fit.apk.sha256)"
+
+      - name: Avisar a la app (apk-version.json)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IFS=. read -r MA MI PA <<< "$VERSION"
+          jq -n --arg v "$VERSION" --argjson c "$((MA * 10000 + MI * 100 + PA))" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/iron-fit.apk" \
+            --arg sha "$(cat "$RUNNER_TEMP/iron-fit.apk.sha256")" \
+            '{version: $v, versionCode: $c, apkUrl: $url, sha256: $sha}' > "$RUNNER_TEMP/apk-version.json"
+          cat "$RUNNER_TEMP/apk-version.json"
+          CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/contents/apk-version.json" -q .sha 2>/dev/null || true)
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/apk-version.json" \
+            -f message="release: v$VERSION" \
+            -f content="$(base64 -w0 "$RUNNER_TEMP/apk-version.json")" \
+            ${CURRENT:+-f sha="$CURRENT"} -q .commit.sha
