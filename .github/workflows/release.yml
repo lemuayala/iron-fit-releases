@@ -129,6 +129,8 @@ jobs:
           chmod +x android/gradlew
           ./android/gradlew -p android :app:assembleRelease --no-daemon --console=plain
           rm -f "$ANDROID_KEYSTORE_PATH"
+          set -x
+          ls -la android/app/build/outputs/apk/release/
           APK=android/app/build/outputs/apk/release/app-release.apk
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
