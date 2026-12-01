@@ -4,13 +4,19 @@
 # El código es privado: se baja solo para compilar, con un token de solo lectura, y nunca se sube ni se imprime.
 #
 # Resguardos (para que nadie pueda usar este repo público para escalar permisos):
-# - Se dispara solo a mano (dueño del repo) o por horario. Nunca desde un pull request: los de forks no ven los
-#   secretos y este workflow no usa `pull_request_target`.
+# - Se dispara solo a mano (dueño del repo), por el aviso del repo del código (al mergear a main un cambio de
+#   package.json, con un token que solo puede lanzar workflows) o por horario. Nunca desde un pull request: los de
+#   forks no ven los secretos y este workflow no usa `pull_request_target`.
+# - Publica siempre la rama main del código: nada sin revisar llega a un release.
 # - Permisos mínimos: el token de Actions es de solo lectura salvo en el paso que publica (contents: write, solo este
 #   repo). Las acciones están fijadas a un commit exacto.
 # - La clave de firma vive en el environment «release», que solo acepta la rama main de este repo.
 # - El token para bajar el código (CODE_READ_TOKEN) es fine-grained, de solo lectura y solo sobre lemuayala/iron-fit.
-# - Si la versión ya está publicada, no hace nada.
+# - Solo arma un APK si la versión de main todavía no tiene su release con el APK. Si el release está completo pero
+#   apk-version.json quedó atrasado (una corrida que falló a la mitad), solo completa el manifiesto.
+#
+# Horario: cada hora, de respaldo (en un repo público no cuesta minutos). GitHub apaga los horarios de los repos
+# públicos tras 60 días sin actividad: el trabajo «mantener vivo» vuelve a habilitar este workflow en cada corrida.
 #
 # Secretos y variables (se cargan con scripts/android-keystore.ps1 del repo del código):
 # - Repo: CODE_READ_TOKEN (secreto) y NEXT_PUBLIC_POSTHOG_KEY (variable, la clave pública de la web).
@@ -19,14 +25,9 @@ name: Publicar APK
 
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: Rama o commit del repo del código
-        default: main
-        required: true
   schedule:
-    # Cada 6 horas: si main del código tiene una versión nueva, la publica sola.
-    - cron: '23 */6 * * *'
+    # Respaldo del aviso del repo del código: si main tiene una versión nueva, la publica sola.
+    - cron: '17 * * * *'
 
 permissions: {}
 
@@ -47,32 +48,42 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       sha: ${{ steps.v.outputs.sha }}
-      publish: ${{ steps.v.outputs.publish }}
+      build: ${{ steps.v.outputs.build }}
+      manifest: ${{ steps.v.outputs.manifest }}
     steps:
       - id: v
         env:
           CODE_TOKEN: ${{ secrets.CODE_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          REF: ${{ inputs.ref || 'main' }}
         run: |
           if [ -z "$CODE_TOKEN" ]; then echo "::error::Falta el secreto CODE_READ_TOKEN"; exit 1; fi
-          SHA=$(GH_TOKEN="$CODE_TOKEN" gh api "repos/$CODE_REPO/commits/$REF" -q .sha)
+          SHA=$(GH_TOKEN="$CODE_TOKEN" gh api "repos/$CODE_REPO/commits/main" -q .sha)
           VERSION=$(GH_TOKEN="$CODE_TOKEN" gh api "repos/$CODE_REPO/contents/package.json?ref=$SHA" -q .content | base64 -d | jq -r .version)
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Versión inválida: $VERSION"; exit 1; fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "La v$VERSION ya está publicada."
-            echo "publish=false" >> "$GITHUB_OUTPUT"
+          # ¿El release existe y trae el APK y su huella?
+          ASSETS=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)
+          if grep -qx iron-fit.apk <<< "$ASSETS" && grep -qx iron-fit.apk.sha256 <<< "$ASSETS"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Hay que publicar la v$VERSION (commit ${SHA::7})."
-            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "Hay que armar la v$VERSION (commit ${SHA::7})."
+            echo "build=true" >> "$GITHUB_OUTPUT"
           fi
+          # ¿El manifiesto que lee la app apunta a esta versión?
+          MANIFEST=$(gh api "repos/$GITHUB_REPOSITORY/contents/apk-version.json" -q .content 2>/dev/null | base64 -d 2>/dev/null | jq -r .version 2>/dev/null || true)
+          if [ "$MANIFEST" = "$VERSION" ]; then
+            echo "manifest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "apk-version.json dice ${MANIFEST:-nada}: hay que llevarlo a $VERSION."
+            echo "manifest=true" >> "$GITHUB_OUTPUT"
+          fi
+          grep -q '=true' "$GITHUB_OUTPUT" || echo "La v$VERSION ya está publicada y la app lo sabe: no hay nada que hacer."
 
   build:
     name: Armar, firmar y publicar
     needs: check
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
@@ -143,14 +154,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP"
+          # Un release a medias (sin el APK) de una corrida que falló se reemplaza entero.
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release delete "v$VERSION" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
           gh release create "v$VERSION" iron-fit.apk iron-fit.apk.sha256 \
             --repo "$GITHUB_REPOSITORY" --title "Iron Fit $VERSION" --latest \
             --notes "APK de Android de Iron Fit $VERSION. SHA-256: $(cat iron-fit.apk.sha256)"
 
+  manifest:
+    name: Avisar a la app (apk-version.json)
+    needs: [check, build]
+    # Tras armar un APK nuevo, o si el release ya estaba completo y el manifiesto quedó atrás.
+    if: >-
+      always() && needs.check.result == 'success' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.check.outputs.manifest == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
       - name: Avisar a la app (apk-version.json)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # La huella sale del release publicado: es la del APK que se descarga.
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern iron-fit.apk.sha256 --dir "$RUNNER_TEMP" --clobber
+          grep -qE '^[0-9a-f]{64}$' "$RUNNER_TEMP/iron-fit.apk.sha256" || { echo "::error::Huella inválida en el release"; exit 1; }
           IFS=. read -r MA MI PA <<< "$VERSION"
           jq -n --arg v "$VERSION" --argjson c "$((MA * 10000 + MI * 100 + PA))" \
             --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/iron-fit.apk" \
@@ -162,3 +194,15 @@ jobs:
             -f message="release: v$VERSION" \
             -f content="$(base64 -w0 "$RUNNER_TEMP/apk-version.json")" \
             ${CURRENT:+-f sha="$CURRENT"} -q .commit.sha
+
+  keepalive:
+    name: Mantener vivo el horario
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/enable"
