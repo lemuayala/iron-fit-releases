@@ -53,3 +53,13 @@ Este repositorio es **solo para las descargas**: no tiene el código de la app.
 
 Sin cuentas ni servidor: tus entrenos, pesos, medidas y fotos viven solo en tu teléfono. La app manda estadísticas de uso
 anónimas (qué pantallas se usan, nunca tus datos ni lo que escribís) y se apagan en **Perfil → App y respaldo**.
+
+## Apoyar el proyecto
+
+Iron Fit es gratis y sin publicidad. Si te sirve y querés darme una mano, cualquier aporte suma:
+
+- **Desde Argentina:** transferencia al alias **`lemuayalamp`** (sin comisión) o
+  [Mercado Pago](https://link.mercadopago.com.ar/lemuelayala) con tarjeta.
+- **Desde otros países:** [PayPal](https://paypal.me/lemuayala).
+
+También lo encontrás en el botón **Sponsor** de este repositorio y en **Perfil → Contacto y apoyo** dentro de la app.
